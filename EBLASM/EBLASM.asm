@@ -5,6 +5,17 @@ extern WriteFile
 section .data
     source db "mov R15, 25", 0
     newline db 13, 10
+    
+    MNEMONIC_MOV db "MOV"
+    MNEMONIC_MOV_LENGTH equ $ - MNEMONIC_MOV
+    
+    msg_mov db "MOV RECOGNIZED", 13, 10
+    msg_mov_length equ $ - msg_mov
+    
+    msg_error db "Unknown instruction", 13,10
+    msg_error_length equ $ - msg_error 
+    
+    HEX_DIGITS db "0123456789ABCDEF"
    
 section .bss
     TOKEN_EOF       equ 0
@@ -18,6 +29,12 @@ section .bss
     tokens resb TOKEN_SIZE * MAX_TOKENS
     bytes_written resd 1
     stdout_handle resq 1
+    
+    destination_register resb 1
+    immediate_value resq 1
+    
+    machine_code resb 10
+    hex_output resb 30
 
     
 section .text
@@ -106,9 +123,7 @@ main:
         jb .NOT_UPPER_LETTER
         
         cmp byte[rsi], 'Z'
-        ja .NOT_UPPER_LETTER
-        
-        
+        ja .NOT_UPPER_LETTER   
         
         mov eax, 1
         ret
@@ -234,6 +249,7 @@ main:
     
         
     LEXER_ERROR:
+        mov eax, 1
         jmp TERMINATE_PROGRAM 
                         
 
@@ -245,7 +261,7 @@ lea rsi, [rel tokens]
 
 PRINT_LOOP:
     cmp qword [rsi + 16], TOKEN_EOF
-    je TERMINATE_PROGRAM
+    je PARSER
     
     mov rdx, [rsi]
     mov r8d, [rsi + 8]
@@ -259,7 +275,7 @@ PRINT_LOOP:
     jmp PRINT_LOOP
 
 
-jmp TERMINATE_PROGRAM
+jmp PARSER
 
 
 PRINT_BYTES:
@@ -273,14 +289,276 @@ PRINT_BYTES:
     
     add rsp, 40
     ret
+    
+    
+
+PARSER:
+    lea rsi, [rel tokens]
+    
+    cmp qword [rsi + 16], TOKEN_WORD
+    jne PARSER_ERROR
+    
+    lea rdx, [rel MNEMONIC_MOV]
+    mov r8, MNEMONIC_MOV_LENGTH
+    
+    CALL COMPARE_TOKEN
+    
+    cmp eax, 1
+    je PARSE_MOV
+    
+    jmp PARSER_ERROR
+
+
+    COMPARE_TOKEN:
+        cmp qword [rsi + 8], r8
+        jne .NOT_EQUAL
+        
+        mov r10, [rsi]
+        mov rcx, 0
+        
+        .COMPARE_LOOP:
+            cmp rcx, r8
+            je .EQUAL
+            
+            mov al, [r10 + rcx]
+            CALL TO_UPPER
+            
+            mov r11b, [rdx + rcx]
+            
+            cmp al, r11b
+            jne .NOT_EQUAL
+            
+            add rcx, 1
+            jmp .COMPARE_LOOP
+                
+        .EQUAL:
+            mov eax, 1
+            ret
+        
+        .NOT_EQUAL:
+            mov eax, 0
+            ret
+            
+    
+    PARSE_MOV:
+        add rsi, TOKEN_SIZE
+        
+        cmp qword [rsi + 16], TOKEN_WORD
+        jne PARSER_ERROR
+        
+        CALL RESOLVE_REGISTER
+        
+        cmp eax, -1
+        je PARSER_ERROR
+        
+        mov [rel destination_register], al
+        
+        add rsi, TOKEN_SIZE
+        cmp qword [rsi + 16], TOKEN_COMMA
+        jne PARSER_ERROR
+        
+        add rsi, TOKEN_SIZE
+       
+        cmp qword [rsi + 16], TOKEN_NUMBER
+        jne PARSER_ERROR
+        
+        cmp qword [rsi + TOKEN_SIZE + 16], TOKEN_EOF
+        jne PARSER_ERROR
+        
+        CALL PARSE_IMMEDIATE
+        jc PARSER_ERROR
+        
+        mov [rel immediate_value], rax
+        CALL ENCODE_MOV
+        
+        lea rdx, [rel msg_mov]
+        mov r8d, msg_mov_length
+        
+        CALL PRINT_BYTES
+        CALL PRINT_MACHINE_CODE
+        
+        mov eax,0
+        jmp TERMINATE_PROGRAM
+        
+    PARSE_IMMEDIATE:
+        mov r10, [RSI]
+        mov rcx, [RSI + 8]
+        mov r9, 0
+        mov r8, 10
+        mov rax, 0
+        
+        
+        PARSE_IMMEDIATE_LOOP:
+            cmp r9, rcx
+            je .STOP_PARSE_IMMEDIATE_LOOP
+            
+            movzx r11, byte[r10 + r9]
+            sub r11, '0'
+            mul r8
+            jc .OVERFLOW
+            add rax, r11
+            jc .OVERFLOW
+            
+            add r9,1
+            jmp PARSE_IMMEDIATE_LOOP
+            
+            .STOP_PARSE_IMMEDIATE_LOOP:
+                clc
+                ret
+                
+            .OVERFLOW:
+                stc
+                ret
+        
+        
+    PARSER_ERROR:
+        lea rdx, [rel msg_error]
+        mov r8d, msg_error_length
+        
+        CALL PRINT_BYTES
+        
+        mov eax, 1
+        jmp TERMINATE_PROGRAM
+
+ 
+ENCODE_MOV:
+    lea rdi, [rel machine_code]
+    movzx eax, byte [rel destination_register]
+    
+    shr eax, 3
+    or eax, 0x48
+    mov [rdi], al
+    
+    movzx eax, byte [rel destination_register]
+    and eax, 7
+    or eax, 0xB8
+    mov [rdi + 1], al
+    
+    mov rax, [rel immediate_value]
+    mov [rdi + 2], rax
+ 
+    ret
+
+PRINT_MACHINE_CODE:
+    sub rsp, 40
+    
+    lea r10, [rel machine_code]
+    lea r11, [rel hex_output]
+    lea r8, [rel HEX_DIGITS]
+    
+    mov rcx, 0
+    
+    .PRINT_LOOP:
+    
+        cmp rcx, 10
+        je .DONE
+        
+        movzx eax, byte [r10 + rcx]
+        mov edx, eax
+        
+        shr eax, 4
+        and edx, 0x0F
+        
+        mov al , [r8 + rax]
+        mov dl , [r8 + rdx]
+        
+        mov [r11], al
+        mov [r11 + 1], dl
+        mov byte [r11 + 2], ' '
+        
+        
+        add r11, 3
+        add rcx, 1
+        jmp .PRINT_LOOP
+    
+    
+    
+    .DONE:
+        lea rdx, [rel hex_output]
+        mov r8d, 29
+        CALL PRINT_BYTES
+        
+        lea rdx, [rel newline]
+        mov r8d, 2
+        CALL PRINT_BYTES
+        
+        add rsp, 40
+        ret
+
+
+TO_UPPER:
+    cmp al , 'a'
+    jb .DONE
+        
+    cmp al, 'z'
+    ja .DONE
+    
+    sub al, 32
+        
+    .DONE:
+        ret
+        
+
+REGISTER_TABLE:
+    db 3, "RAX"
+    db 3, "RCX"
+    db 3, "RDX"
+    db 3, "RBX"
+    db 3, "RSP"
+    db 3, "RBP"
+    db 3, "RSI"
+    db 3, "RDI"
+    db 2, "R8",0
+    db 2, "R9",0
+    db 3, "R10"
+    db 3, "R11"
+    db 3, "R12"
+    db 3, "R13"
+    db 3, "R14"
+    db 3, "R15"
+    
+    REGISTER_COUNT equ 16
+    REGISTER_SIZE  equ 4
+    
+RESOLVE_REGISTER:
+    mov r9, 0
+    
+    RESOLVE_REGISTER_LOOP:
+        lea rdx, [rel REGISTER_TABLE]
+        lea rdx, [rdx + r9 * 4]
+        
+        movzx r8, byte[rdx]
+        inc rdx
+        
+        CALL COMPARE_TOKEN
+        
+        cmp eax, 1
+        je .RETURN_INDEX
+        
+        add r9, 1
+        
+        cmp r9, 16
+        jb RESOLVE_REGISTER_LOOP
+        
+        jmp .RESOLVE_REGISTER_ERROR
+        
+        .RETURN_INDEX:
+            mov eax, r9d
+            ret
+            
+            
+        .RESOLVE_REGISTER_ERROR:
+            mov eax, -1
+            ret
+    
+        
 
 TERMINATE_PROGRAM:
     add rsp, 40
     pop rdi
     pop rsi
-    xor eax, eax
     ret
-    
+
     
     
     
