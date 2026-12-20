@@ -3,11 +3,17 @@ extern WriteFile
 
 
 section .data
-    source db "mov R15, 25", 0
+    source db "MOV RAX,RBX", 0
     newline db 13, 10
     
     MNEMONIC_MOV db "MOV"
     MNEMONIC_MOV_LENGTH equ $ - MNEMONIC_MOV
+    
+    MNEMONIC_NOP db "NOP"
+    MNEMONIC_NOP_LENGTH equ $ - MNEMONIC_NOP
+    
+    MNEMONIC_RET db "RET"
+    MNEMONIC_RET_LENGTH equ $ - MNEMONIC_RET
     
     msg_mov db "MOV RECOGNIZED", 13, 10
     msg_mov_length equ $ - msg_mov
@@ -33,14 +39,18 @@ section .bss
     destination_register resb 1
     immediate_value resq 1
     
-    machine_code resb 10
-    hex_output resb 30
+    machine_code resb 15
+    machine_code_size resq 1
+    hex_output resb 45
+    
+    source_register resb 1
 
     
 section .text
 global main
 
 main:
+    mov rbp, rsp; for correct debugging
     push rsi
     push rdi
     sub rsp, 40
@@ -306,6 +316,22 @@ PARSER:
     cmp eax, 1
     je PARSE_MOV
     
+    lea rdx, [rel MNEMONIC_NOP]
+    mov r8, MNEMONIC_NOP_LENGTH
+    
+    CALL COMPARE_TOKEN
+    
+    cmp eax, 1
+    je PARSE_NOP
+    
+    lea rdx, [rel MNEMONIC_RET]
+    mov r8, MNEMONIC_RET_LENGTH
+    
+    CALL COMPARE_TOKEN
+    
+    cmp eax, 1
+    je PARSE_RET
+    
     jmp PARSER_ERROR
 
 
@@ -358,9 +384,17 @@ PARSER:
         jne PARSER_ERROR
         
         add rsi, TOKEN_SIZE
+        
+        cmp qword [rsi + TOKEN_SIZE + 16], TOKEN_EOF
+        jne PARSER_ERROR
        
         cmp qword [rsi + 16], TOKEN_NUMBER
-        jne PARSER_ERROR
+        je PARSE_MOV_IMMIDIATE
+        
+        cmp qword [rsi + 16], TOKEN_WORD
+        je PARSE_MOV_REGISTER
+        
+        jmp PARSER_ERROR
         
         cmp qword [rsi + TOKEN_SIZE + 16], TOKEN_EOF
         jne PARSER_ERROR
@@ -379,6 +413,60 @@ PARSER:
         
         mov eax,0
         jmp TERMINATE_PROGRAM
+        
+    PARSE_MOV_REGISTER:
+    
+        CALL RESOLVE_REGISTER
+        cmp eax, -1
+        je PARSER_ERROR
+        
+        mov [rel source_register], al
+        
+        CALL ENCODE_MOV_REGISTER
+        CALL PRINT_MACHINE_CODE
+        
+        mov eax, 0
+        jmp TERMINATE_PROGRAM
+        
+        
+    PARSE_MOV_IMMIDIATE:
+    
+        CALL PARSE_IMMEDIATE
+        jc PARSER_ERROR
+        
+        mov [rel immediate_value], rax
+        
+        CALL ENCODE_MOV
+        CALL PRINT_MACHINE_CODE
+        
+        mov eax, 0
+        jmp TERMINATE_PROGRAM
+        
+        
+    PARSE_NOP:
+        add rsi, TOKEN_SIZE
+        
+        cmp qword [rsi + 16], TOKEN_EOF
+        jne PARSER_ERROR
+        
+        CALL ENCODE_NOP
+        CALL PRINT_MACHINE_CODE
+        
+        mov eax, 0
+        jmp TERMINATE_PROGRAM
+        
+    PARSE_RET:
+        add rsi, TOKEN_SIZE
+        
+        cmp qword [rsi + 16], TOKEN_EOF
+        jne PARSER_ERROR
+        
+        CALL ENCODE_RET
+        CALL PRINT_MACHINE_CODE
+        
+        mov eax, 0
+        jmp TERMINATE_PROGRAM
+        
         
     PARSE_IMMEDIATE:
         mov r10, [RSI]
@@ -422,6 +510,9 @@ PARSER:
 
  
 ENCODE_MOV:
+    
+    mov qword [rel machine_code_size], 10
+    
     lea rdi, [rel machine_code]
     movzx eax, byte [rel destination_register]
     
@@ -439,6 +530,49 @@ ENCODE_MOV:
  
     ret
 
+ENCODE_MOV_REGISTER:
+    mov qword [rel machine_code_size], 3
+    lea rdi, [rel machine_code]
+    
+    mov eax, 0x48
+    movzx ecx, byte [rel source_register]
+    shr ecx, 3
+    shl ecx, 2
+    or eax, ecx
+    
+    movzx ecx, byte [rel destination_register]
+    shr ecx, 3
+    or eax, ecx
+    
+    mov [rdi], al
+    
+    mov byte [rdi + 1], 0x89
+    
+    mov eax, 0xC0
+    
+    movzx ecx, byte [rel source_register]
+    and ecx, 7
+    shl ecx, 3
+    or eax, ecx
+    
+    movzx ecx, byte [rel destination_register]
+    and ecx, 7
+    or eax, ecx
+    
+    mov [rdi + 2], al
+    
+    ret
+    
+ENCODE_NOP:
+    mov byte[rel machine_code], 0x90
+    mov qword [rel machine_code_size], 1
+    ret
+    
+ENCODE_RET:
+    mov byte [rel machine_code], 0xC3
+    mov qword [rel machine_code_size], 1
+    ret
+
 PRINT_MACHINE_CODE:
     sub rsp, 40
     
@@ -450,7 +584,7 @@ PRINT_MACHINE_CODE:
     
     .PRINT_LOOP:
     
-        cmp rcx, 10
+        cmp rcx, [rel machine_code_size]
         je .DONE
         
         movzx eax, byte [r10 + rcx]
@@ -475,7 +609,9 @@ PRINT_MACHINE_CODE:
     
     .DONE:
         lea rdx, [rel hex_output]
-        mov r8d, 29
+        mov r8d, [rel machine_code_size]
+        imul r8d, 3
+        dec r8d
         CALL PRINT_BYTES
         
         lea rdx, [rel newline]
