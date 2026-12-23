@@ -3,7 +3,7 @@ extern WriteFile
 
 
 section .data
-    source db "SUB R15, R8", 0
+    source db "inc r15", 0
     newline db 13, 10
     
     msg_mov db "MOV RECOGNIZED", 13, 10
@@ -37,13 +37,18 @@ section .bss
     source_register resb 1
     
     instruction_opcode resb 1
+    
+    instruction_extention resb 1
+    
+    immediate_negative resb 1
+    
+    
 
     
 section .text
 global main
 
 main:
-    mov rbp, rsp; for correct debugging
     push rsi
     push rdi
     sub rsp, 40
@@ -80,8 +85,20 @@ main:
         cmp eax, 1
         je READ_COMMA
         
+        cmp byte [rsi], '-'
+        je CHECK_NEGATIVE_NUMBER
+        
                                         
         jmp LEXER_ERROR 
+        
+    CHECK_NEGATIVE_NUMBER:
+        cmp byte [rsi + 1], '0'
+        jb LEXER_ERROR
+        
+        cmp byte [rsi + 1], '9'
+        ja LEXER_ERROR
+        
+        jmp READ_NUMBER
                     
     CHECK_DIGIT:
         cmp byte [rsi], '0'
@@ -189,6 +206,14 @@ main:
         add RSI, 1
         
         CALL CHECK_DIGIT
+        cmp eax, 1
+        je NUMBER_LOOP
+        
+        CALL CHECK_UPPER_LETTER
+        cmp eax, 1
+        je NUMBER_LOOP
+        
+        CALL CHECK_LOWER_LETTER
         cmp eax, 1
         je NUMBER_LOOP
         
@@ -308,11 +333,17 @@ PARSER:
     mov dl, [rax + 5]
     mov [rel instruction_opcode], dl
     
+    mov dl, [rax + 7]
+    mov [rel instruction_extention], dl
+    
     cmp byte[rax + 6], 0
     je PARSE_ZERO_OPERANDS
     
     cmp byte [rax + 6], 2
     je PARSE_TWO_OPERANDS
+    
+    cmp byte [rax + 6], 1
+    je PARSE_ONE_OPERAND
     
     jmp PARSER_ERROR
 
@@ -391,7 +422,42 @@ PARSER:
         mov eax, 0
         jmp TERMINATE_PROGRAM
     
-        
+    PARSE_ONE_OPERAND:
+    
+        add rsi, TOKEN_SIZE
+    
+        cmp qword [rsi + 16], TOKEN_WORD
+        jne PARSER_ERROR
+    
+        CALL RESOLVE_REGISTER
+    
+        cmp eax, -1
+        je PARSER_ERROR
+    
+        mov [rel destination_register], al
+    
+        add rsi, TOKEN_SIZE
+    
+        cmp qword [rsi + 16], TOKEN_EOF
+        jne PARSER_ERROR
+    
+        cmp byte [rel instruction_extention], 0xFF
+        je .STACK_REGISTER
+    
+        CALL ENCODE_UNARY_REGISTER
+        jmp .PRINT_OUTPUT
+    
+        .STACK_REGISTER:
+    
+            CALL ENCODE_STACK_REGISTER
+    
+        .PRINT_OUTPUT:
+    
+            CALL PRINT_MACHINE_CODE
+    
+            mov eax, 0
+            jmp TERMINATE_PROGRAM
+            
     
     PARSE_TWO_OPERANDS:
         add rsi, TOKEN_SIZE
@@ -425,20 +491,45 @@ PARSER:
         
     
     PARSE_IMMEDIATE_OPERAND:
-        
-        cmp byte [rel instruction_opcode], 0x89
-        jne PARSER_ERROR
-        
+    
         CALL PARSE_IMMEDIATE
         jc PARSER_ERROR
         
         mov [rel immediate_value], rax
         
-        CALL ENCODE_MOV
-        CALL PRINT_MACHINE_CODE
+        cmp byte [rel instruction_opcode], 0x89
+        je .MOV_IMMEDIATE
         
-        mov eax, 0
-        jmp TERMINATE_PROGRAM
+        cmp byte [rel instruction_extention],7
+        ja PARSER_ERROR
+        
+        cmp byte [rel immediate_negative], 1
+        je .CHECK_NEGATIVE
+        
+        cmp rax, 0x7FFFFFFF
+        ja PARSER_ERROR
+        jmp .ENCODE
+        
+        .CHECK_NEGATIVE:
+        
+            cmp rax, -2147483648
+            jl PARSER_ERROR
+            
+        .ENCODE:
+            CALL ENCODE_REG_IMMEDIATE
+            
+        jmp .PRINT_OUTPUT
+        
+        .MOV_IMMEDIATE:
+            
+            CALL ENCODE_MOV
+            
+        .PRINT_OUTPUT:
+        
+            CALL PRINT_MACHINE_CODE
+            
+            mov eax, 0
+            jmp TERMINATE_PROGRAM
         
     PARSE_REGISTER_OPERAND:
         CALL RESOLVE_REGISTER
@@ -502,27 +593,105 @@ PARSER:
         mov r8, 10
         mov rax, 0
         
+        mov byte [rel immediate_negative], 0
         
-        PARSE_IMMEDIATE_LOOP:
-            cmp r9, rcx
-            je .STOP_PARSE_IMMEDIATE_LOOP
+        cmp byte[r10], '-'
+        jne .DETECT_BASE
+        
+        mov byte [rel immediate_negative],1
+        inc r9
+        
+        .DETECT_BASE:
+            cmp byte [r10 + r9],'0'
+            jne .PARSE_LOOP
             
-            movzx r11, byte[r10 + r9]
-            sub r11, '0'
-            mul r8
-            jc .OVERFLOW
-            add rax, r11
-            jc .OVERFLOW
+            lea rdx, [r9 + 1]
+            cmp rdx, rcx
+            jae .PARSE_LOOP
             
-            add r9,1
-            jmp PARSE_IMMEDIATE_LOOP
+            mov r11b, [r10 + rdx]
             
+            or r11b, 0x20
+            
+            cmp r11b, 'x'
+            je .HEX
+            
+            cmp r11b, 'b'
+            je .BINARY
+            
+            jmp .PARSE_LOOP
+            
+            .HEX:
+                mov r8, 16
+                jmp .SKIP_PREFIX
+            .BINARY:
+                mov r8, 2
+            .SKIP_PREFIX:
+                add r9,2
+                
+                cmp r9, rcx
+                jae .OVERFLOW
+        
+        .PARSE_LOOP:
+
+                cmp r9, rcx
+                je .STOP_PARSE_IMMEDIATE_LOOP
+            
+                movzx r11, byte [r10 + r9]
+            
+                ; Check for decimal digit
+                cmp r11b, '0'
+                jb .OVERFLOW
+            
+                cmp r11b, '9'
+                jbe .DECIMAL_DIGIT
+            
+                ; Convert uppercase to lowercase
+                or r11b, 0x20
+            
+                ; Check for hexadecimal digit
+                cmp r11b, 'a'
+                jb .OVERFLOW
+            
+                cmp r11b, 'f'
+                ja .OVERFLOW
+            
+                sub r11, 'a' - 10
+                jmp .VALIDATE_DIGIT
+            
+            .DECIMAL_DIGIT:
+            
+                sub r11, '0'
+            
+            .VALIDATE_DIGIT:
+            
+                cmp r11, r8
+                jae .OVERFLOW
+            
+                mul r8
+                jc .OVERFLOW
+            
+                add rax, r11
+                jc .OVERFLOW
+            
+                inc r9
+                jmp .PARSE_LOOP
             .STOP_PARSE_IMMEDIATE_LOOP:
-                clc
-                ret
+                cmp byte [rel immediate_negative], 0
+                je .DONE
+                
+                mov rdx, 0x8000000000000000   
+                cmp rax, rdx
+                ja .OVERFLOW
+                
+                neg rax
+                jmp .DONE
                 
             .OVERFLOW:
                 stc
+                ret
+            .DONE:
+                clc
                 ret
         
         
@@ -555,6 +724,38 @@ ENCODE_MOV:
     mov rax, [rel immediate_value]
     mov [rdi + 2], rax
  
+    ret
+
+ENCODE_UNARY_REGISTER:
+
+    mov qword [rel machine_code_size], 3
+
+    lea rdi, [rel machine_code]
+
+    ; Encode REX prefix
+    movzx eax, byte [rel destination_register]
+    shr eax, 3
+    or eax, 0x48
+
+    mov [rdi], al
+
+    ; Encode opcode
+    mov al, [rel instruction_opcode]
+    mov [rdi + 1], al
+
+    ; Encode ModR/M
+    mov eax, 0xC0
+
+    movzx ecx, byte [rel instruction_extention]
+    shl ecx, 3
+    or eax, ecx
+
+    movzx ecx, byte [rel destination_register]
+    and ecx, 7
+    or eax, ecx
+
+    mov [rdi + 2], al
+
     ret
 
 ENCODE_REG_REG:
@@ -590,6 +791,53 @@ ENCODE_REG_REG:
     
     ret
     
+ENCODE_REG_IMMEDIATE:
+    mov qword [rel machine_code_size], 7
+    
+    lea rdi, [rel machine_code]
+    
+    movzx eax, byte [rel destination_register]
+    shr eax, 3
+    or eax, 0x48
+    
+    mov [rdi], al
+    
+    mov byte [rdi + 1], 0x81
+    
+    mov eax, 0xC0
+    
+    movzx ecx, byte [rel instruction_extention]
+    shl ecx, 3
+    or eax, ecx
+            
+    movzx ecx, byte [rel destination_register]
+    and ecx, 7
+    or eax, ecx
+    
+    mov [rdi + 2], al
+    
+    cmp qword [rel immediate_value], -128
+    jl .IMMEDIATE_32
+
+    cmp qword [rel immediate_value], 127
+    jg .IMMEDIATE_32
+    
+        .IMMEDIATE_8:
+            mov qword [rel machine_code_size], 4
+            mov byte [rdi + 1], 0x83
+            
+            mov al, [rel immediate_value]
+            mov [rdi + 3], al 
+            
+            ret
+            
+        
+    
+        .IMMEDIATE_32:
+            mov eax, [rel immediate_value]
+            mov [rdi + 3], eax  
+            ret
+
 ENCODE_ZERO_OPERANDS:
     mov al, [rel instruction_opcode]
     mov [rel machine_code], al
@@ -598,6 +846,32 @@ ENCODE_ZERO_OPERANDS:
     ret
         
         
+ENCODE_STACK_REGISTER:
+
+    movzx eax, byte [rel destination_register]
+    and eax, 7
+    or al, [rel instruction_opcode]
+        
+    cmp byte [rel destination_register], 8
+    jae .EXTENDED_REGISTER    
+    
+    mov [rel machine_code], al
+
+    mov qword [rel machine_code_size], 1
+
+    ret
+    .EXTENDED_REGISTER:
+
+        mov byte [rel machine_code], 0x41
+
+        mov [rel machine_code + 1], al
+
+        mov qword [rel machine_code_size], 2
+
+        ret
+    
+        
+                
 ENCODE_MOV_REGISTER:
     mov r8b, 0x89
     jmp ENCODE_REG_REG
@@ -681,16 +955,22 @@ TO_UPPER:
         
 INSTRUCTION_TABLE:
 
-    db 3, "MOV", 0,    0x89, 2, 0
+    db 3, "MOV", 0,    0x89, 2, 0xFF
     db 3, "ADD", 0,    0x01, 2, 0
-    db 3, "SUB", 0,    0x29, 2, 0
-    db 3, "AND", 0,    0x21, 2, 0
-    db 2, "OR",  0, 0, 0x09, 2, 0
-    db 3, "XOR", 0,    0x31, 2, 0
-    db 3, "CMP", 0,    0x39, 2, 0
-    db 4, "TEST",      0x85, 2, 0
-    db 3, "NOP", 0,    0x90, 0, 0
-    db 3, "RET", 0,    0xC3, 0, 0
+    db 3, "SUB", 0,    0x29, 2, 5
+    db 3, "AND", 0,    0x21, 2, 4
+    db 2, "OR",  0, 0, 0x09, 2, 1
+    db 3, "XOR", 0,    0x31, 2, 6
+    db 3, "CMP", 0,    0x39, 2, 7
+    db 4, "TEST",      0x85, 2, 0xFF
+    db 3, "NOP", 0,    0x90, 0, 0xFF
+    db 3, "RET", 0,    0xC3, 0, 0xFF
+    db 4, "PUSH",    0x50, 1, 0xFF
+    db 3, "POP", 0, 0x58, 1, 0xFF
+    db 3, "INC", 0, 0xFF, 1, 0
+    db 3, "DEC", 0, 0xFF, 1, 1
+    db 3, "NOT", 0, 0xF7, 1, 2
+    db 3, "NEG", 0, 0xF7, 1, 3
 
     INSTRUCTION_SIZE equ 8
     INSTRUCTION_COUNT equ ($ - INSTRUCTION_TABLE) / INSTRUCTION_SIZE
