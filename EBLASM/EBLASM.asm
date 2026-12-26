@@ -3,11 +3,11 @@ extern WriteFile
 
 
 section .data
-    source db "inc r15", 0
+    source db "imul R15, R8, -129", 0
     newline db 13, 10
     
     msg_mov db "MOV RECOGNIZED", 13, 10
-    msg_mov_length equ $ - msg_mov
+    msg_mov_length equ $ - msg_mov  
     
     msg_error db "Unknown instruction", 13,10
     msg_error_length equ $ - msg_error 
@@ -41,6 +41,8 @@ section .bss
     instruction_extention resb 1
     
     immediate_negative resb 1
+    
+    operand_count resb 1
     
     
 
@@ -319,11 +321,51 @@ PRINT_BYTES:
     ret
     
     
+COUNT_OPERANDS:
+
+    mov r10, rsi
+    add r10, TOKEN_SIZE
+
+    mov eax, 0
+
+    cmp qword [r10 + 16], TOKEN_EOF
+    je .END_LOOP
+
+    mov eax, 1
+
+    .COUNT_LOOP:
+
+        cmp qword [r10 + 16], TOKEN_EOF
+        je .END_LOOP
+
+        cmp qword [r10 + 16], TOKEN_COMMA
+        je .INCREMENT
+
+        jmp .NEXT_TOKEN
+
+    .INCREMENT:
+
+        add eax, 1
+
+    .NEXT_TOKEN:
+
+        add r10, TOKEN_SIZE
+        jmp .COUNT_LOOP
+
+    .END_LOOP:
+
+        ret
+
+    
+    
 PARSER:
     lea rsi, [rel tokens]
     
     cmp qword [rsi + 16], TOKEN_WORD
     jne PARSER_ERROR
+    
+    CALL COUNT_OPERANDS
+    mov [rel operand_count], al
     
     CALL RESOLVE_MNEMONIC
     
@@ -344,6 +386,9 @@ PARSER:
     
     cmp byte [rax + 6], 1
     je PARSE_ONE_OPERAND
+    
+    cmp byte [rax + 6], 3
+    je PARSE_THREE_OPERANDS
     
     jmp PARSER_ERROR
 
@@ -488,8 +533,86 @@ PARSER:
         je PARSE_REGISTER_OPERAND
         
         jmp PARSER_ERROR
-        
     
+    PARSE_THREE_OPERANDS:
+    
+        ; Destination register
+        add rsi, TOKEN_SIZE
+    
+        cmp qword [rsi + 16], TOKEN_WORD
+        jne PARSER_ERROR
+    
+        CALL RESOLVE_REGISTER
+    
+        cmp eax, -1
+        je PARSER_ERROR
+    
+        mov [rel destination_register], al
+    
+        ; First comma
+        add rsi, TOKEN_SIZE
+    
+        cmp qword [rsi + 16], TOKEN_COMMA
+        jne PARSER_ERROR
+    
+        ; Source register
+        add rsi, TOKEN_SIZE
+    
+        cmp qword [rsi + 16], TOKEN_WORD
+        jne PARSER_ERROR
+    
+        CALL RESOLVE_REGISTER
+    
+        cmp eax, -1
+        je PARSER_ERROR
+    
+        mov [rel source_register], al
+    
+        ; Second comma
+        add rsi, TOKEN_SIZE
+    
+        cmp qword [rsi + 16], TOKEN_COMMA
+        jne PARSER_ERROR
+    
+        ; Immediate value
+        add rsi, TOKEN_SIZE
+    
+        cmp qword [rsi + 16], TOKEN_NUMBER
+        jne PARSER_ERROR
+    
+        CALL PARSE_IMMEDIATE
+        jc PARSER_ERROR
+    
+        ; Validate signed 32-bit range
+        cmp byte [rel immediate_negative], 1
+        je .CHECK_NEGATIVE
+    
+        cmp rax, 0x7FFFFFFF
+        ja PARSER_ERROR
+    
+        jmp .STORE_IMMEDIATE
+    
+        .CHECK_NEGATIVE:
+    
+            cmp rax, -2147483648
+            jl PARSER_ERROR
+    
+        .STORE_IMMEDIATE:
+    
+            mov [rel immediate_value], rax
+    
+        ; Validate EOF
+        add rsi, TOKEN_SIZE
+    
+        cmp qword [rsi + 16], TOKEN_EOF
+        jne PARSER_ERROR
+    
+        CALL ENCODE_IMUL_IMMEDIATE
+        CALL PRINT_MACHINE_CODE
+    
+        mov eax, 0
+        jmp TERMINATE_PROGRAM
+        
     PARSE_IMMEDIATE_OPERAND:
     
         CALL PARSE_IMMEDIATE
@@ -532,20 +655,32 @@ PARSER:
             jmp TERMINATE_PROGRAM
         
     PARSE_REGISTER_OPERAND:
+    
         CALL RESOLVE_REGISTER
-        
+    
         cmp eax, -1
         je PARSER_ERROR
-        
+    
         mov [rel source_register], al
-        
+    
+        cmp byte [rel instruction_opcode], 0xAF
+        je .IMUL_REGISTER
+    
         mov r8b, [rel instruction_opcode]
-        
+    
         CALL ENCODE_REG_REG
-        CALL PRINT_MACHINE_CODE
-        
-        mov eax, 0
-        jmp TERMINATE_PROGRAM
+        jmp .PRINT_OUTPUT
+    
+        .IMUL_REGISTER:
+    
+            CALL ENCODE_IMUL_REGISTER
+    
+        .PRINT_OUTPUT:
+    
+            CALL PRINT_MACHINE_CODE
+    
+            mov eax, 0
+            jmp TERMINATE_PROGRAM
         
     PARSE_MOV_IMMEDIATE:
     
@@ -870,8 +1005,108 @@ ENCODE_STACK_REGISTER:
 
         ret
     
-        
-                
+ENCODE_IMUL_REGISTER:
+
+    mov qword [rel machine_code_size], 4
+
+    lea rdi, [rel machine_code]
+
+    ; Encode REX prefix
+    mov eax, 0x48
+
+    movzx ecx, byte [rel destination_register]
+    shr ecx, 3
+    shl ecx, 2
+    or eax, ecx
+
+    movzx ecx, byte [rel source_register]
+    shr ecx, 3
+    or eax, ecx
+
+    mov [rdi], al
+
+    ; Encode two-byte opcode
+    mov byte [rdi + 1], 0x0F
+    mov byte [rdi + 2], 0xAF
+
+    ; Encode ModR/M
+    mov eax, 0xC0
+
+    movzx ecx, byte [rel destination_register]
+    and ecx, 7
+    shl ecx, 3
+    or eax, ecx
+
+    movzx ecx, byte [rel source_register]
+    and ecx, 7
+    or eax, ecx
+
+    mov [rdi + 3], al
+
+    ret
+    
+    
+ENCODE_IMUL_IMMEDIATE:
+
+    lea rdi, [rel machine_code]
+
+    ; Encode REX prefix
+    mov eax, 0x48
+
+    movzx ecx, byte [rel destination_register]
+    shr ecx, 3
+    shl ecx, 2
+    or eax, ecx
+
+    movzx ecx, byte [rel source_register]
+    shr ecx, 3
+    or eax, ecx
+
+    mov [rdi], al
+
+    ; Encode ModR/M
+    mov eax, 0xC0
+
+    movzx ecx, byte [rel destination_register]
+    and ecx, 7
+    shl ecx, 3
+    or eax, ecx
+
+    movzx ecx, byte [rel source_register]
+    and ecx, 7
+    or eax, ecx
+
+    mov [rdi + 2], al
+
+    ; Determine immediate size
+    cmp qword [rel immediate_value], -128
+    jl .IMMEDIATE_32
+
+    cmp qword [rel immediate_value], 127
+    jg .IMMEDIATE_32
+
+    .IMMEDIATE_8:
+
+        mov byte [rdi + 1], 0x6B
+
+        mov al, [rel immediate_value]
+        mov [rdi + 3], al
+
+        mov qword [rel machine_code_size], 4
+
+        ret
+
+    .IMMEDIATE_32:
+
+        mov byte [rdi + 1], 0x69
+
+        mov eax, [rel immediate_value]
+        mov [rdi + 3], eax
+
+        mov qword [rel machine_code_size], 7
+
+        ret          
+         
 ENCODE_MOV_REGISTER:
     mov r8b, 0x89
     jmp ENCODE_REG_REG
@@ -971,39 +1206,55 @@ INSTRUCTION_TABLE:
     db 3, "DEC", 0, 0xFF, 1, 1
     db 3, "NOT", 0, 0xF7, 1, 2
     db 3, "NEG", 0, 0xF7, 1, 3
+    db 3, "MUL", 0, 0xF7, 1, 4
+    db 4, "IMUL",   0xF7, 1, 5
+    db 3, "DIV", 0, 0xF7, 1, 6
+    db 4, "IDIV",   0xF7, 1, 7
+    db 4, "IMUL", 0xAF, 2, 0xFF
+    db 4, "IMUL", 0x69, 3, 0xFF
+    
 
     INSTRUCTION_SIZE equ 8
     INSTRUCTION_COUNT equ ($ - INSTRUCTION_TABLE) / INSTRUCTION_SIZE
     
 RESOLVE_MNEMONIC:
-   
+
     mov r9, 0
-    
+
     .RESOLVE_LOOP:
-        lea rdi, [rel INSTRUCTION_TABLE]
-        lea rdi, [rdi + r9 * 8]
-        
+
         cmp r9, INSTRUCTION_COUNT
         jae .NOT_FOUND
-        
-        movzx r8, byte[rdi]
+
+        lea rdi, [rel INSTRUCTION_TABLE]
+        lea rdi, [rdi + r9 * 8]
+
+        mov al, [rel operand_count]
+        cmp byte [rdi + 6], al
+        jne .NEXT_INSTRUCTION
+
+        movzx r8, byte [rdi]
         lea rdx, [rdi + 1]
-        
+
         CALL COMPARE_TOKEN
-        
+
         cmp eax, 1
         je .RETURN_INDEX
-        
+
+    .NEXT_INSTRUCTION:
+
         add r9, 1
         jmp .RESOLVE_LOOP
-        
-        .RETURN_INDEX:
-         mov rax, rdi
-         ret
-         
-        .NOT_FOUND:
-         mov eax, 0
-         ret
+
+    .RETURN_INDEX:
+
+        mov rax, rdi
+        ret
+
+    .NOT_FOUND:
+
+        mov eax, 0
+        ret
         
 
 REGISTER_TABLE:
