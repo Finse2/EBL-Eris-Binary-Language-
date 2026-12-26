@@ -3,7 +3,7 @@ extern WriteFile
 
 
 section .data
-    source db "imul R15, R8, -129", 0
+    source db "PUSH -129", 0
     newline db 13, 10
     
     msg_mov db "MOV RECOGNIZED", 13, 10
@@ -13,10 +13,13 @@ section .data
     msg_error_length equ $ - msg_error 
     
     HEX_DIGITS db "0123456789ABCDEF"
+    
+    REGISTER_CL db "CL"
+    REGISTER_CL_LENGTH equ $ - REGISTER_CL
    
 section .bss
     TOKEN_EOF       equ 0
-    TOKEN_WORD      equ 1
+    TOKEN_WORD      equ 1   
     TOKEN_NUMBER    equ 2
     TOKEN_COMMA     equ 3
    
@@ -454,6 +457,41 @@ PARSER:
         mov byte [rel instruction_opcode], 0x89
         jmp PARSE_TWO_OPERANDS
         
+    PARSE_ONE_IMMEDIATE:
+    
+        cmp byte [rel instruction_opcode], 0x50
+        jne PARSER_ERROR
+    
+        CALL PARSE_IMMEDIATE
+        jc PARSER_ERROR
+    
+        cmp byte [rel immediate_negative], 1
+        je .CHECK_NEGATIVE
+    
+        cmp rax, 0x7FFFFFFF
+        ja PARSER_ERROR
+    
+        jmp .STORE_IMMEDIATE
+    
+        .CHECK_NEGATIVE:
+    
+            cmp rax, -2147483648
+            jl PARSER_ERROR
+    
+        .STORE_IMMEDIATE:
+    
+            mov [rel immediate_value], rax
+    
+        add rsi, TOKEN_SIZE
+    
+        cmp qword [rsi + 16], TOKEN_EOF
+        jne PARSER_ERROR
+    
+        CALL ENCODE_PUSH_IMMEDIATE
+        CALL PRINT_MACHINE_CODE
+    
+        mov eax, 0
+        jmp TERMINATE_PROGRAM
 
     PARSE_ZERO_OPERANDS:
         add rsi, TOKEN_SIZE
@@ -470,6 +508,9 @@ PARSER:
     PARSE_ONE_OPERAND:
     
         add rsi, TOKEN_SIZE
+        
+        cmp qword [rsi + 16], TOKEN_NUMBER
+        je PARSE_ONE_IMMEDIATE
     
         cmp qword [rsi + 16], TOKEN_WORD
         jne PARSER_ERROR
@@ -617,44 +658,89 @@ PARSER:
     
         CALL PARSE_IMMEDIATE
         jc PARSER_ERROR
-        
+    
         mov [rel immediate_value], rax
         
+        cmp byte [rel instruction_opcode], 0xC1
+        je .SHIFT_IMMEDIATE
+    
         cmp byte [rel instruction_opcode], 0x89
         je .MOV_IMMEDIATE
+    
+        cmp byte [rel instruction_opcode], 0xAF
+        je .VALIDATE_IMMEDIATE
         
-        cmp byte [rel instruction_extention],7
+        cmp byte [rel instruction_opcode], 0x85
+        je .VALIDATE_IMMEDIATE
+    
+        cmp byte [rel instruction_extention], 7
         ja PARSER_ERROR
-        
-        cmp byte [rel immediate_negative], 1
-        je .CHECK_NEGATIVE
-        
-        cmp rax, 0x7FFFFFFF
-        ja PARSER_ERROR
-        jmp .ENCODE
-        
+    
+        .VALIDATE_IMMEDIATE:
+    
+            cmp byte [rel immediate_negative], 1
+            je .CHECK_NEGATIVE
+    
+            cmp rax, 0x7FFFFFFF
+            ja PARSER_ERROR
+    
+            jmp .ENCODE
+    
         .CHECK_NEGATIVE:
-        
+    
             cmp rax, -2147483648
             jl PARSER_ERROR
-            
+    
         .ENCODE:
+    
+            cmp byte [rel instruction_opcode], 0xAF
+            je .IMUL_IMMEDIATE
+            
+            cmp byte [rel instruction_opcode], 0x85
+            je .TEST_IMMEDIATE
+    
             CALL ENCODE_REG_IMMEDIATE
+            jmp .PRINT_OUTPUT
             
-        jmp .PRINT_OUTPUT
-        
+            .TEST_IMMEDIATE:
+
+                CALL ENCODE_TEST_IMMEDIATE
+
+                jmp .PRINT_OUTPUT
+    
+        .IMUL_IMMEDIATE:
+    
+            mov al, [rel destination_register]
+            mov [rel source_register], al
+    
+            CALL ENCODE_IMUL_IMMEDIATE
+            jmp .PRINT_OUTPUT
+    
         .MOV_IMMEDIATE:
-            
+    
             CALL ENCODE_MOV
-            
+            jmp .PRINT_OUTPUT
+        
+        .SHIFT_IMMEDIATE:
+
+            cmp rax, 255
+            ja PARSER_ERROR
+        
+            CALL ENCODE_SHIFT_IMMEDIATE
+        
+            jmp .PRINT_OUTPUT
+    
         .PRINT_OUTPUT:
         
             CALL PRINT_MACHINE_CODE
-            
+    
             mov eax, 0
             jmp TERMINATE_PROGRAM
         
     PARSE_REGISTER_OPERAND:
+    
+        cmp byte [rel instruction_opcode], 0xC1
+        je .SHIFT_CL
     
         CALL RESOLVE_REGISTER
     
@@ -674,6 +760,21 @@ PARSER:
         .IMUL_REGISTER:
     
             CALL ENCODE_IMUL_REGISTER
+            jmp .PRINT_OUTPUT
+    
+        .SHIFT_CL:
+    
+            lea rdx, [rel REGISTER_CL]
+            mov r8, REGISTER_CL_LENGTH
+    
+            CALL COMPARE_TOKEN
+    
+            cmp eax, 1
+            jne PARSER_ERROR
+    
+            mov byte [rel instruction_opcode], 0xD3
+    
+            CALL ENCODE_UNARY_REGISTER
     
         .PRINT_OUTPUT:
     
@@ -681,7 +782,7 @@ PARSER:
     
             mov eax, 0
             jmp TERMINATE_PROGRAM
-        
+            
     PARSE_MOV_IMMEDIATE:
     
         CALL PARSE_IMMEDIATE
@@ -974,12 +1075,29 @@ ENCODE_REG_IMMEDIATE:
             ret
 
 ENCODE_ZERO_OPERANDS:
-    mov al, [rel instruction_opcode]
+
+    mov al, [rel instruction_extention]
+
+    cmp al, 0xFF
+    je .NO_PREFIX
+
     mov [rel machine_code], al
-    
-    mov qword [rel machine_code_size], 1
+
+    mov al, [rel instruction_opcode]
+    mov [rel machine_code + 1], al
+
+    mov qword [rel machine_code_size], 2
+
     ret
-        
+
+    .NO_PREFIX:
+
+        mov al, [rel instruction_opcode]
+        mov [rel machine_code], al
+
+        mov qword [rel machine_code_size], 1
+
+        ret
         
 ENCODE_STACK_REGISTER:
 
@@ -1004,7 +1122,66 @@ ENCODE_STACK_REGISTER:
         mov qword [rel machine_code_size], 2
 
         ret
-    
+
+ENCODE_TEST_IMMEDIATE:
+
+    mov byte [rel instruction_opcode], 0xF7
+    mov byte [rel instruction_extention], 0
+
+    CALL ENCODE_UNARY_REGISTER
+
+    mov eax, [rel immediate_value]
+    mov [rel machine_code + 3], eax
+
+    mov qword [rel machine_code_size], 7
+
+    ret
+           
+ENCODE_SHIFT_IMMEDIATE:
+
+    lea rdi, [rel machine_code]
+
+    ; Encode REX
+    movzx eax, byte [rel destination_register]
+    shr eax, 3
+    or eax, 0x48
+
+    mov [rdi], al
+
+    ; Encode ModR/M
+    mov eax, 0xC0
+
+    movzx ecx, byte [rel instruction_extention]
+    shl ecx, 3
+    or eax, ecx
+
+    movzx ecx, byte [rel destination_register]
+    and ecx, 7
+    or eax, ecx
+
+    mov [rdi + 2], al
+
+    ; Select opcode
+    cmp qword [rel immediate_value], 1
+    je .SHIFT_ONE
+
+    mov byte [rdi + 1], 0xC1
+
+    mov al, [rel immediate_value]
+    mov [rdi + 3], al
+
+    mov qword [rel machine_code_size], 4
+
+    ret
+
+    .SHIFT_ONE:
+
+        mov byte [rdi + 1], 0xD1
+
+        mov qword [rel machine_code_size], 3
+
+        ret
+        
 ENCODE_IMUL_REGISTER:
 
     mov qword [rel machine_code_size], 4
@@ -1106,7 +1283,42 @@ ENCODE_IMUL_IMMEDIATE:
         mov qword [rel machine_code_size], 7
 
         ret          
-         
+
+        
+ENCODE_PUSH_IMMEDIATE:
+
+    lea rdi, [rel machine_code]
+
+    cmp qword [rel immediate_value], -128
+    jl .IMMEDIATE_32
+
+    cmp qword [rel immediate_value], 127
+    jg .IMMEDIATE_32
+
+    .IMMEDIATE_8:
+
+        mov byte [rdi], 0x6A
+
+        mov al, [rel immediate_value]
+        mov [rdi + 1], al
+
+        mov qword [rel machine_code_size], 2
+
+        ret
+
+    .IMMEDIATE_32:
+
+        mov byte [rdi], 0x68
+
+        mov eax, [rel immediate_value]
+        mov [rdi + 1], eax
+
+        mov qword [rel machine_code_size], 5
+
+        ret                        
+                                
+                                        
+                                                        
 ENCODE_MOV_REGISTER:
     mov r8b, 0x89
     jmp ENCODE_REG_REG
@@ -1212,6 +1424,29 @@ INSTRUCTION_TABLE:
     db 4, "IDIV",   0xF7, 1, 7
     db 4, "IMUL", 0xAF, 2, 0xFF
     db 4, "IMUL", 0x69, 3, 0xFF
+    db 3, "ROL", 0, 0xC1, 2, 0
+    db 3, "ROR", 0, 0xC1, 2, 1
+    db 3, "RCL", 0, 0xC1, 2, 2
+    db 3, "RCR", 0, 0xC1, 2, 3
+    db 3, "SHL", 0, 0xC1, 2, 4
+    db 3, "SAL", 0, 0xC1, 2, 4
+    db 3, "SHR", 0, 0xC1, 2, 5
+    db 3, "SAR", 0, 0xC1, 2, 7
+    db 3, "ADC", 0, 0x11, 2, 2
+    db 3, "SBB", 0, 0x19, 2, 3
+    db 3, "CLC", 0, 0xF8, 0, 0xFF
+    db 3, "STC", 0, 0xF9, 0, 0xFF
+    db 3, "CMC", 0, 0xF5, 0, 0xFF
+    db 3, "CLD", 0, 0xFC, 0, 0xFF
+    db 3, "STD", 0, 0xFD, 0, 0xFF
+    db 3, "CBW", 0, 0x98, 0, 0x66
+    db 4, "CWDE",   0x98, 0, 0xFF
+    db 4, "CDQE",   0x98, 0, 0x48
+    db 3, "CWD", 0, 0x99, 0, 0x66
+    db 3, "CDQ", 0, 0x99, 0, 0xFF
+    db 3, "CQO", 0, 0x99, 0, 0x48
+    db 4, "XCHG", 0x87, 2, 0xFF
+    
     
 
     INSTRUCTION_SIZE equ 8
